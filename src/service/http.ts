@@ -7,6 +7,7 @@ import { ingest, registerShipment } from '../warehouse/intake.js';
 import { cartonDetail, listShipment, loadDetail, shipmentSummary, type Collection } from '../warehouse/query.js';
 import { cancelLoad, confirmRelease, issuedReceipt } from '../dispatch/release.js';
 import { decodeReceipt } from '../dispatch/receipt.js';
+import { getReweigh, listEvidenceRejections, listReweighs, submitReweigh } from '../warehouse/reweigh.js';
 
 type Payload = { status: number; result: unknown; binary?: never }
   | { status: number; binary: Buffer; result?: never };
@@ -24,7 +25,13 @@ type Routes =
   | { type: 'list'; shipment: string; collection: Collection }
   | { type: 'carton'; shipment: string; carton: string }
   | { type: 'load'; shipment: string; load: string; action: 'view' | 'cancel' | 'release' | 'receipt' }
+  | { type: 'reweighCollection'; shipment: string }
+  | { type: 'reweighDetail'; shipment: string; record: string }
+  | { type: 'rejections'; shipment: string }
   | { type: 'verify' };
+
+const REWEIGH_GROUPS = new Set(['reweighs', 'reweigh', 'reweigh-records', 'reweigh_records', 'evidence']);
+const REJECTION_GROUPS = new Set(['evidence-rejections', 'reweigh-rejections', 'rejections']);
 
 class RequestError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -58,6 +65,17 @@ function route(url: URL): Routes {
       action: (final ?? 'view') as 'view' | 'cancel' | 'release' | 'receipt',
     };
   }
+  if (group && REWEIGH_GROUPS.has(group)) {
+    if (child === undefined && final === undefined) {
+      return { type: 'reweighCollection', shipment };
+    }
+    if (child && final === undefined && !extra.length) {
+      return { type: 'reweighDetail', shipment, record: identifier(child, 'reweighId') };
+    }
+  }
+  if (group && REJECTION_GROUPS.has(group) && child === undefined && final === undefined) {
+    return { type: 'rejections', shipment };
+  }
   throw new RequestError(404, 'ROUTE', '没有此操作入口');
 }
 
@@ -71,10 +89,18 @@ function ensureQuery(url: URL, keys: readonly string[]): void {
   }
 }
 
-function method(endpoint: Routes): 'GET' | 'POST' {
-  if (endpoint.type === 'packet' || endpoint.type === 'verify' || endpoint.type === 'register') return 'POST';
-  if (endpoint.type === 'load' && (endpoint.action === 'cancel' || endpoint.action === 'release')) return 'POST';
-  return 'GET';
+function allowedMethods(endpoint: Routes): string[] {
+  if (endpoint.type === 'packet' || endpoint.type === 'verify' || endpoint.type === 'register') return ['POST'];
+  if (endpoint.type === 'reweighCollection') return ['GET', 'POST'];
+  if (endpoint.type === 'load' && (endpoint.action === 'cancel' || endpoint.action === 'release')) return ['POST'];
+  return ['GET'];
+}
+
+function queryKeys(endpoint: Routes): readonly string[] {
+  if (endpoint.type === 'list' || endpoint.type === 'reweighCollection' || endpoint.type === 'rejections') {
+    return ['after', 'limit'];
+  }
+  return [];
 }
 
 function respond(res: ServerResponse, payload: Payload, allow?: string): void {
@@ -155,6 +181,12 @@ function readOperation(endpoint: Routes, url: URL, db: WarehouseDatabase): Paylo
       return endpoint.action === 'receipt'
         ? { status: 200, binary: issuedReceipt(db, endpoint.shipment, endpoint.load) }
         : { status: 200, result: loadDetail(db, endpoint.shipment, endpoint.load) };
+    case 'reweighCollection':
+      return { status: 200, result: listReweighs(db, endpoint.shipment, url.searchParams) };
+    case 'reweighDetail':
+      return { status: 200, result: getReweigh(db, endpoint.shipment, endpoint.record) };
+    case 'rejections':
+      return { status: 200, result: listEvidenceRejections(db, endpoint.shipment, url.searchParams) };
     default:
       throw new RequestError(405, 'METHOD', '使用该入口支持的方法');
   }
@@ -171,6 +203,10 @@ function writeOperation(endpoint: Routes, bytes: Buffer, db: WarehouseDatabase):
       return { status: 200, result: decodeReceipt(bytes) };
     case 'register':
       return { status: 201, result: registerShipment(db, decodeJSON(bytes)) };
+    case 'reweighCollection': {
+      const result = submitReweigh(db, endpoint.shipment, decodeJSON(bytes));
+      return { status: result.outcome === 'duplicate' ? 200 : 201, result };
+    }
     case 'load': {
       const input = decodeJSON(bytes);
       if (endpoint.action === 'cancel') {
@@ -192,14 +228,14 @@ export function createQuayServer(db: WarehouseDatabase, maxUploads = DEFAULT_UPL
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const endpoint = route(url);
-    const supported = method(endpoint);
-    if (req.method !== supported) {
+    const supportedMethods = allowedMethods(endpoint);
+    if (!supportedMethods.includes(req.method ?? '')) {
       req.resume();
-      respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } }, supported);
+      respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } }, supportedMethods.join(', '));
       return;
     }
-    ensureQuery(url, endpoint.type === 'list' ? ['after', 'limit'] : []);
-    if (supported === 'GET') {
+    ensureQuery(url, queryKeys(endpoint));
+    if (req.method === 'GET') {
       respond(res, readOperation(endpoint, url, db));
       return;
     }

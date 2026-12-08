@@ -3,7 +3,19 @@ import { array, identifier, object, quantity, WireError } from '../wire/fields.j
 import { WarehouseDatabase, WarehouseError } from './database.js';
 import { recordCartons, recordSort } from './packing.js';
 import { recordLoad } from './loading.js';
+import { EvidenceMismatch, retainEvidenceRejection } from './evidence.js';
 import { MAX_FRAMES } from '../wire/envelope.js';
+
+// 复称证据通道与交接记账同属入库流程，从 intake 一并导出便于核验脚本按入口模块引用。
+export {
+  submitReweigh,
+  listReweighs,
+  getReweigh,
+  listEvidenceRejections,
+  recordReweigh,
+  registerReweigh,
+  ingestReweigh,
+} from './reweigh.js';
 
 export type Role = Packet['kind'];
 
@@ -105,41 +117,61 @@ export function ingest(db: WarehouseDatabase, bytes: Buffer): {
 } {
   const { packet, digest } = decodePacket(bytes);
   const { shipmentId, packetId, kind } = packet;
-  return db.transaction(() => {
-    const shipment = requireShipment(db, shipmentId);
-    const known = db.one<IncomingPacket>(
-      'SELECT * FROM packets WHERE shipment = ? AND id = ?', shipmentId, packetId,
-    );
-    if (known) {
-      if (known.digest !== digest) {
-        throw new WarehouseError('PACKET_ID_CONFLICT', '包号已绑定不同的字节内容', { shipmentId, packetId });
+  try {
+    return db.transaction(() => {
+      const shipment = requireShipment(db, shipmentId);
+      const known = db.one<IncomingPacket>(
+        'SELECT * FROM packets WHERE shipment = ? AND id = ?', shipmentId, packetId,
+      );
+      if (known) {
+        if (known.digest !== digest) {
+          throw new WarehouseError('PACKET_ID_CONFLICT', '包号已绑定不同的字节内容', { shipmentId, packetId });
+        }
+        return { shipmentId, packetId, kind, digest, outcome: 'duplicate' as const, records: known.rows };
       }
-      return { shipmentId, packetId, kind, digest, outcome: 'duplicate', records: known.rows };
+      checkWindow(shipment, packet.issuedAt);
+      const device = db.one<{ role: Role }>(
+        'SELECT role FROM devices WHERE shipment = ? AND id = ?', shipmentId, packet.deviceId,
+      );
+      if (device?.role !== kind) {
+        throw new WarehouseError('DEVICE_ROLE', '设备未登记为本包的业务角色', { deviceId: packet.deviceId }, 422);
+      }
+      const records = packet.kind === 'sort' ? packet.bins.length
+        : packet.kind === 'pack' ? packet.cartons.length : packet.slots.length;
+      db.sql.prepare(`
+        INSERT INTO packets (shipment, id, device, kind, digest, issued_at, rows)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(shipmentId, packetId, packet.deviceId, kind, digest, packet.issuedAt, records);
+      switch (packet.kind) {
+        case 'sort':
+          recordSort(db, packet);
+          break;
+        case 'pack':
+          recordCartons(db, packet);
+          break;
+        case 'load':
+          recordLoad(db, shipment, packet);
+          break;
+      }
+      return { shipmentId, packetId, kind, digest, outcome: 'accepted' as const, records };
+    });
+  } catch (error) {
+    // 证明与整包不吻合时，主事务已回滚（整包不计入台账），但拒绝原因必须
+    // 在独立事务中留存，使经办人之后仍能在查询中看到可见的拒绝原因。
+    if (error instanceof EvidenceMismatch) {
+      db.transaction(() => {
+        retainEvidenceRejection(db, {
+          shipment: shipmentId,
+          record: error.recordId ?? null,
+          packet: error.packetId ?? packetId,
+          stage: 'sort_reconcile',
+          code: error.code,
+          reason: error.message,
+          context: error.context,
+          createdAt: packet.issuedAt,
+        });
+      });
     }
-    checkWindow(shipment, packet.issuedAt);
-    const device = db.one<{ role: Role }>(
-      'SELECT role FROM devices WHERE shipment = ? AND id = ?', shipmentId, packet.deviceId,
-    );
-    if (device?.role !== kind) {
-      throw new WarehouseError('DEVICE_ROLE', '设备未登记为本包的业务角色', { deviceId: packet.deviceId }, 422);
-    }
-    const records = packet.kind === 'sort' ? packet.bins.length
-      : packet.kind === 'pack' ? packet.cartons.length : packet.slots.length;
-    db.sql.prepare(`
-      INSERT INTO packets (shipment, id, device, kind, digest, issued_at, rows)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(shipmentId, packetId, packet.deviceId, kind, digest, packet.issuedAt, records);
-    switch (packet.kind) {
-      case 'sort':
-        recordSort(db, packet);
-        break;
-      case 'pack':
-        recordCartons(db, packet);
-        break;
-      case 'load':
-        recordLoad(db, shipment, packet);
-        break;
-    }
-    return { shipmentId, packetId, kind, digest, outcome: 'accepted', records };
-  });
+    throw error;
+  }
 }

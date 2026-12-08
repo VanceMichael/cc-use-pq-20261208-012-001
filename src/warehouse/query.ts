@@ -5,7 +5,8 @@ import { requireManifest } from './loading.js';
 
 const LISTS = {
   bins: `
-    SELECT id, packet, orchard, grade, count, grams, defects, remaining_count, remaining_grams
+    SELECT id, packet, orchard, grade, count, grams, defects, remaining_count, remaining_grams,
+           seq, provenance, evidence_record
     FROM bins WHERE shipment = ? AND id > ? ORDER BY id LIMIT ?
   `,
   cartons: `
@@ -28,13 +29,36 @@ const LISTS = {
 
 export type Collection = keyof typeof LISTS;
 
+type BinSummaryRow = {
+  recorded: number;
+  available_fruit: number;
+  available_grams: number;
+  evidence_bins: number;
+  evidence_available_fruit: number;
+  evidence_available_grams: number;
+};
+
+type CartonPortionRow = {
+  bin: string;
+  count: number;
+  grams: number;
+  orchard: string;
+  packet: string | null;
+  digest: string | null;
+  provenance: 'machine' | 'reweigh';
+  evidence_record: string | null;
+};
+
 export function shipmentSummary(db: WarehouseDatabase, id: string) {
   return db.transaction(() => ({
     shipment: requireShipment(db, id),
     devices: db.all('SELECT id, role FROM devices WHERE shipment = ? ORDER BY id', id),
-    bins: db.one(`
+    bins: db.one<BinSummaryRow>(`
       SELECT count(*) AS recorded, coalesce(sum(remaining_count), 0) AS available_fruit,
-             coalesce(sum(remaining_grams), 0) AS available_grams
+             coalesce(sum(remaining_grams), 0) AS available_grams,
+             coalesce(sum(CASE WHEN provenance = 'reweigh' THEN 1 ELSE 0 END), 0) AS evidence_bins,
+             coalesce(sum(CASE WHEN provenance = 'reweigh' THEN remaining_count ELSE 0 END), 0) AS evidence_available_fruit,
+             coalesce(sum(CASE WHEN provenance = 'reweigh' THEN remaining_grams ELSE 0 END), 0) AS evidence_available_grams
       FROM bins WHERE shipment = ?
     `, id),
     cartons: db.one(`
@@ -75,10 +99,14 @@ export function cartonDetail(db: WarehouseDatabase, shipmentId: string, cartonId
     if (!carton) {
       throw new WarehouseError('CARTON_UNKNOWN', '箱号尚未入账', { shipmentId, cartonId }, 404);
     }
-    const portions = db.all(`
-      SELECT s.bin, s.count, s.grams, b.orchard, b.packet, p.digest
-      FROM portions s JOIN bins b ON b.shipment = s.shipment AND b.id = s.bin
-      JOIN packets p ON p.shipment = b.shipment AND p.id = b.packet
+    const portions = db.all<CartonPortionRow>(`
+      SELECT s.bin, s.count, s.grams, b.orchard, b.packet,
+             coalesce(p.digest, r.digest) AS digest,
+             b.provenance, b.evidence_record
+      FROM portions s
+      JOIN bins b ON b.shipment = s.shipment AND b.id = s.bin
+      LEFT JOIN packets p ON p.shipment = b.shipment AND p.id = b.packet
+      LEFT JOIN reweigh_records r ON r.shipment = b.shipment AND r.id = b.evidence_record
       WHERE s.shipment = ? AND s.carton = ? ORDER BY s.bin
     `, shipmentId, cartonId);
     return { carton, portions };
